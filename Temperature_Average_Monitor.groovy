@@ -19,12 +19,14 @@
  *  Install multiple times for multiple sensor groups.
  *
  *  Version history
+ *   1.2.0  2026-12-19  Current temperature display on main page: large average card, range bar,
+ *                      per-sensor tiles with last-update time, Refresh button
  *   1.1.0  2026-12-19  Messages-per-event setting (replaces repeat toggle), daily message cap,
  *                      "X of Y" alert count on status page, version info
  *   1.0.0  2026-12-19  Initial release
  */
 
-String appVersion() { return "1.1.0" }
+String appVersion() { return "1.2.0" }
 String appVersionDate() { return "2026-12-19" }
 
 definition(
@@ -53,10 +55,16 @@ preferences {
 
 def mainPage() {
     dynamicPage(name: "mainPage", title: "<b>Temperature Average Monitor</b>", install: true, uninstall: true) {
+        if (sensors) {
+            section() {
+                paragraph displayHtml()
+                input "btnRefresh", "button", title: "Refresh"
+            }
+        }
         section() {
             label title: "Name this monitor", required: true, defaultValue: "Temperature Monitor"
         }
-        section("<b>Status</b>") {
+        section("<b>Alert status</b>") {
             paragraph statusHtml()
         }
         section("<b>Setup</b>") {
@@ -226,6 +234,10 @@ def logsOff() {
 }
 
 def appButtonHandler(String btn) {
+    if (btn == "btnRefresh") {
+        evaluate()   // page re-renders with fresh readings after the button press
+        return
+    }
     if (btn == "btnTest") {
         def r = getReadings()
         String cond = (r.avg != null) ? determineCondition(r.avg, false) : "normal"
@@ -629,8 +641,82 @@ private String statusHtml() {
         if (state.repeatsDone) s += "<br><i>Message limit reached</i>"
         if (dailyCapReached()) s += "<br><i>Daily cap reached</i>"
     }
-    s += "<br><br>" + readingsHtml(r)
     return s
+}
+
+/* ---------- Current temperature display ---------- */
+
+private String displayHtml() {
+    Map r = getReadings()
+    String u = "°${location.temperatureScale}"
+    String cond = state.condition ?: "normal"
+    Map colors = [normal: "#2e7d32", high: "#c62828", low: "#1565c0"]
+    String c = colors[cond] ?: "#2e7d32"
+    TimeZone tz = location.timeZone
+
+    String avgTxt = r.avg != null ? "${fmt(r.avg)}${u}" : "--"
+    List limits = []
+    if (lowEnabled && lowTemp != null) limits << "Low limit ${fmt(lowTemp as BigDecimal)}${u}"
+    if (highEnabled && highTemp != null) limits << "High limit ${fmt(highTemp as BigDecimal)}${u}"
+
+    String h = "<div style='font-family:sans-serif;max-width:640px'>"
+    // Big average card
+    h += "<div style='background:${c};color:#fff;border-radius:14px;padding:16px 20px;text-align:center'>"
+    h += "<div style='font-size:14px;opacity:.9'>${escapeHtml(app.label ?: 'Average')}</div>"
+    h += "<div style='font-size:54px;font-weight:bold;line-height:1.1'>${avgTxt}</div>"
+    h += "<div style='font-size:13px;letter-spacing:1px'>AVERAGE &bull; ${statusWord(cond)}</div>"
+    if (r.min != null) {
+        h += "<div style='font-size:13px;margin-top:6px;opacity:.9'>Range ${fmt(r.min)}${u} – ${fmt(r.max)}${u} &bull; ${r.valid.size()} sensor(s)</div>"
+    }
+    if (limits) h += "<div style='font-size:12px;opacity:.85'>${limits.join(' &nbsp;|&nbsp; ')}</div>"
+    h += "</div>"
+
+    // Range bar
+    String bar = rangeBarHtml(r.avg)
+    if (bar) h += bar
+
+    // Sensor tiles
+    h += "<div style='display:flex;flex-wrap:wrap;gap:8px;margin-top:10px'>"
+    r.all.each { s ->
+        String border = "#ccc"
+        String tag = ""
+        if (s.stale) { border = "#f9a825"; tag = "stale – ignored" }
+        else if (r.valid.size() > 1 && s.name == r.hottest?.name) { border = "#c62828"; tag = "warmest" }
+        else if (r.valid.size() > 1 && s.name == r.coldest?.name) { border = "#1565c0"; tag = "coldest" }
+        h += "<div style='flex:1 1 140px;border:2px solid ${border};border-radius:10px;padding:8px 10px'>"
+        h += "<div style='font-size:12px;color:#555;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>${escapeHtml(s.name)}</div>"
+        h += "<div style='font-size:24px;font-weight:bold'>${fmt(s.temp)}${u}</div>"
+        h += "<div style='font-size:11px;color:#777'>${timeAgo(s.updated)}${tag ? ' &bull; ' + tag : ''}</div>"
+        h += "</div>"
+    }
+    h += "</div>"
+    h += "<div style='font-size:11px;color:#888;margin-top:6px'>As of ${new Date().format('h:mm:ss a', tz)}</div>"
+    h += "</div>"
+    return h
+}
+
+private String rangeBarHtml(BigDecimal avg) {
+    if (avg == null || !(highEnabled && highTemp != null && lowEnabled && lowTemp != null)) return ""
+    BigDecimal lo = lowTemp as BigDecimal, hi = highTemp as BigDecimal
+    if (hi <= lo) return ""
+    BigDecimal pad = (hi - lo) * 0.5
+    BigDecimal min = lo - pad, max = hi + pad, span = max - min
+    def pct = { BigDecimal v -> Math.max(0d, Math.min(100d, ((v - min) / span * 100) as double)) }
+    double loP = pct(lo), hiP = pct(hi), aP = pct(avg)
+    String s = "<div style='position:relative;height:14px;margin:14px 4px 4px;border-radius:7px;"
+    s += "background:linear-gradient(to right,#1565c0 0%,#1565c0 ${loP}%,#43a047 ${loP}%,#43a047 ${hiP}%,#c62828 ${hiP}%,#c62828 100%)'>"
+    s += "<div style='position:absolute;left:calc(${aP}% - 3px);top:-5px;width:6px;height:24px;background:#222;border-radius:3px'></div>"
+    s += "</div>"
+    return s
+}
+
+private String timeAgo(Date d) {
+    if (!d) return "no update time"
+    long secs = ((now() - d.time) / 1000L) as long
+    if (secs < 60) return "just now"
+    if (secs < 3600) return "${(secs / 60) as long} min ago"
+    if (secs < 86400) return "${(secs / 3600) as long} hr ago"
+    return "${(secs / 86400) as long} days ago"
 }
 
 private String readingsHtml(Map r) {

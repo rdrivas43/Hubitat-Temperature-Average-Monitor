@@ -2,7 +2,7 @@
 
 A Hubitat Elevation app that averages a group of temperature sensors and sends alerts by Twilio SMS and/or Hubitat notification devices when the average goes above or below limits you set.
 
-**Current version:** 1.1.0 (2026-12-19)
+**Current version:** 1.2.0 (2026-12-19)
 
 ## Features
 
@@ -15,12 +15,15 @@ A Hubitat Elevation app that averages a group of temperature sensors and sends a
 - Messages per event (1, a set number, or until back to normal), repeat interval and time limit
 - Daily message cap per monitor
 - Twilio SMS to multiple numbers, from a Twilio number or Messaging Service SID
+- Current temperature display: large color-coded average, range bar against your limits, and a tile for each sensor with its last update time
 - Test button and live status page
 
 ## Installation
 
 1. In Hubitat, open **Apps Code → + New App**.
-2. Paste the contents of `Temperature_Average_Monitor.groovy` (or use **Import** with the raw GitHub URL) and click **Save**.
+2. Paste the contents of `Temperature_Average_Monitor.groovy`, or click **Import** and use
+   `https://raw.githubusercontent.com/rdrivas43/Hubitat-Temperature-Average-Monitor/main/Temperature_Average_Monitor.groovy`,
+   then click **Save**.
 3. Open **Apps → + Add User App → Temperature Average Monitor**.
 4. Install it more than once to monitor separate sensor groups.
 
@@ -50,5 +53,6 @@ You need your Twilio **Account SID**, **Auth Token**, and a Twilio phone number 
 
 ## Version history
 
+- **1.2.0** (2026-12-19) – Current temperature display on the main page (average card, range bar, per-sensor tiles, Refresh button)
 - **1.1.0** (2026-12-19) – Messages-per-event setting (replaces repeat toggle), daily message cap, "X of Y" alert count on status page, version info
 - **1.0.0** (2026-12-19) – Initial release
