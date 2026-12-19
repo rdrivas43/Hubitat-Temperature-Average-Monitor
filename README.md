@@ -1,0 +1,54 @@
+# Temperature Average Monitor for Hubitat
+
+A Hubitat Elevation app that averages a group of temperature sensors and sends alerts by Twilio SMS and/or Hubitat notification devices when the average goes above or below limits you set.
+
+**Current version:** 1.1.0 (2026-12-19)
+
+## Features
+
+- Average any number of temperature sensors, with optional exclusion of sensors that stop reporting
+- Optional virtual child device showing the live average
+- High and/or low limits with hysteresis to prevent repeated alerts at the limit
+- Custom alert and back-to-normal messages with placeholders, including per-device values
+- Alert window by time of day (overnight OK), days of week and modes
+- Delay before the first alert
+- Messages per event (1, a set number, or until back to normal), repeat interval and time limit
+- Daily message cap per monitor
+- Twilio SMS to multiple numbers, from a Twilio number or Messaging Service SID
+- Test button and live status page
+
+## Installation
+
+1. In Hubitat, open **Apps Code → + New App**.
+2. Paste the contents of `Temperature_Average_Monitor.groovy` (or use **Import** with the raw GitHub URL) and click **Save**.
+3. Open **Apps → + Add User App → Temperature Average Monitor**.
+4. Install it more than once to monitor separate sensor groups.
+
+## Message placeholders
+
+| Placeholder | Meaning |
+|---|---|
+| `%label%` | Monitor name |
+| `%avg%` | Average temperature |
+| `%unit%` | F or C |
+| `%status%` | TOO HIGH / TOO LOW / NORMAL |
+| `%limit%` | The limit that was crossed |
+| `%high%` / `%low%` | Configured limits |
+| `%min%` / `%max%` | Lowest / highest reading |
+| `%hottest%` / `%coldest%` | Sensor name and temperature |
+| `%devices%` | Every sensor with its temperature |
+| `%count%` | Number of sensors used in the average |
+| `%alertnum%` | Alert number for this event |
+| `%duration%` | Minutes out of range |
+| `%mode%`, `%time%`, `%date%` | Hub mode, time, date |
+| `%temp:Device Name%` | One sensor's temperature |
+| `%dev:Device Name:attribute%` | Any attribute, e.g. `%dev:Garage Sensor:battery%` |
+
+## Twilio setup
+
+You need your Twilio **Account SID**, **Auth Token**, and a Twilio phone number (or Messaging Service SID). Enter phone numbers in E.164 format, e.g. `+15551234567`. Use the **Send test message** button on the Notifications page; any Twilio error appears under "Last result."
+
+## Version history
+
+- **1.1.0** (2026-12-19) – Messages-per-event setting (replaces repeat toggle), daily message cap, "X of Y" alert count on status page, version info
+- **1.0.0** (2026-12-19) – Initial release
