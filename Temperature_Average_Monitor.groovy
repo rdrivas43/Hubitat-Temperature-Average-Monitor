@@ -19,6 +19,12 @@
  *  Install multiple times for multiple sensor groups.
  *
  *  Version history
+ *   1.3.0  2026-12-19  Fixes: hysteresis could hold "high" below the low limit; fast polling lost after
+ *                      saving settings mid-alert; steady sensors wrongly marked stale; duplicate alerts
+ *                      from simultaneous events (singleThreaded + debounce). Adds: Twilio API Key support,
+ *                      SMS-friendly text (avoids costly Unicode SMS), masked phone numbers in logs,
+ *                      per-recipient send results, push fallback when SMS fails, settings validation,
+ *                      sensors-offline alert
  *   1.2.0  2026-12-19  Current temperature display on main page: large average card, range bar,
  *                      per-sensor tiles with last-update time, Refresh button
  *   1.1.0  2026-12-19  Messages-per-event setting (replaces repeat toggle), daily message cap,
@@ -26,7 +32,7 @@
  *   1.0.0  2026-12-19  Initial release
  */
 
-String appVersion() { return "1.2.0" }
+String appVersion() { return "1.3.0" }
 String appVersionDate() { return "2026-12-19" }
 
 definition(
@@ -38,7 +44,8 @@ definition(
     iconUrl: "",
     iconX2Url: "",
     iconX3Url: "",
-    singleInstance: false
+    singleInstance: false,
+    singleThreaded: true
 )
 
 preferences {
@@ -95,6 +102,8 @@ def sensorsPage() {
             input "decimals", "enum", title: "Decimal places", options: ["0", "1", "2"], defaultValue: "1"
             input "createChild", "bool", title: "Create a virtual device that shows the average temperature",
                   defaultValue: false
+            input "offlineAlert", "bool", title: "Alert when too few sensors are reporting (and when they're back)",
+                  defaultValue: true
         }
         if (sensors) {
             section("<b>Current readings</b>") { paragraph readingsHtml(getReadings()) }
@@ -111,7 +120,8 @@ def limitsPage() {
             input "lowEnabled", "bool", title: "Alert when average is BELOW a limit", defaultValue: true, submitOnChange: true
             if (lowEnabled) input "lowTemp", "decimal", title: "Low limit (${u})", required: true
             input "hysteresis", "decimal", title: "Hysteresis (${u}) – how far back inside the limit before it counts as normal",
-                  defaultValue: 1.0
+                  defaultValue: 1.0, range: "0..20"
+            limitWarnings().each { paragraph "<span style='color:#c62828'><b>Check:</b> ${it}</span>" }
         }
         section("<b>Alert message</b>") {
             input "alertMessage", "textarea", title: "Out-of-range message", required: true, submitOnChange: true,
@@ -146,6 +156,9 @@ def schedulePage() {
             input "days", "enum", title: "Only on these days", multiple: true, required: false,
                   options: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
             input "modes", "mode", title: "Only in these modes", multiple: true, required: false
+            if ((startTime && !endTime) || (!startTime && endTime)) {
+                paragraph "<span style='color:#c62828'><b>Check:</b> set both a From and an Until time – one alone is ignored.</span>"
+            }
         }
         section("<b>Before the first alert</b>") {
             input "delayMinutes", "number", title: "Average must stay out of range this many minutes before alerting (0 = immediately)",
@@ -180,9 +193,13 @@ def notifyPage() {
             input "twilioEnabled", "bool", title: "Send SMS with Twilio", defaultValue: false, submitOnChange: true
             if (twilioEnabled) {
                 input "twilioSid", "text", title: "Account SID (starts with AC)", required: true
-                input "twilioToken", "password", title: "Auth Token", required: true
+                input "twilioKeySid", "text", title: "API Key SID (starts with SK) – recommended; leave blank to use the Auth Token", required: false
+                input "twilioToken", "password", title: "API Key Secret (or Auth Token if no API Key)", required: true
                 input "twilioFrom", "text", title: "From: Twilio number (+15551234567) or Messaging Service SID (MG...)", required: true
                 input "twilioTo", "text", title: "Send to (comma-separated, +1 format): +15551234567, +15559876543", required: true
+                input "smsPlain", "bool", title: "SMS-friendly text – drop ° and swap fancy punctuation so texts aren't sent as costlier Unicode SMS",
+                      defaultValue: true
+                twilioWarnings().each { paragraph "<span style='color:#c62828'><b>Check:</b> ${it}</span>" }
             }
         }
         section("<b>Hubitat notification devices</b>") {
@@ -192,6 +209,9 @@ def notifyPage() {
         section("<b>Test</b>") {
             input "btnTest", "button", title: "Send test message"
             if (state.lastSendResult) paragraph "<b>Last result:</b> ${escapeHtml(state.lastSendResult)}"
+            if (state.smsResults) {
+                paragraph "<small>" + state.smsResults.collect { k, v -> "${escapeHtml(k)}: ${escapeHtml(v)}" }.join("<br>") + "</small>"
+            }
         }
     }
 }
@@ -223,6 +243,7 @@ def initialize() {
     state.fastPoll = false
     if (sensors) subscribe(sensors, "temperature", tempHandler)
     manageChild()
+    if ((state.condition ?: "normal") != "normal") startFastPoll()   // keep repeats on time after a settings save mid-alert
     runEvery5Minutes("evaluate")      // catches stale sensors & window changes
     if (logEnable) runIn(1800, "logsOff")
     evaluate()
@@ -254,6 +275,10 @@ def appButtonHandler(String btn) {
 
 def tempHandler(evt) {
     logDebug "${evt.displayName} temperature: ${evt.value}"
+    runIn(2, "debouncedEvaluate", [overwrite: true])   // coalesce bursts when several sensors report together
+}
+
+def debouncedEvaluate() {
     evaluate()
 }
 
@@ -268,7 +293,17 @@ def evaluate() {
     int needed = (minSensors ?: 1) as int
     if (r.avg == null || r.valid.size() < needed) {
         logDebug "Not enough valid sensors (${r.valid.size()}/${needed}); skipping evaluation"
+        if (!state.sensorsDown) {
+            state.sensorsDown = true
+            log.warn "${app.label}: only ${r.valid.size()} of ${needed} required sensors reporting"
+            if (offlineAlert != false) sendAll("${app.label}: only ${r.valid.size()} of ${needed} required temperature sensors are reporting. Monitoring paused.")
+        }
         return
+    }
+    if (state.sensorsDown) {
+        state.sensorsDown = false
+        logInfo "Enough sensors reporting again"
+        if (offlineAlert != false) sendAll("${app.label}: sensors reporting again. Average ${fmt(r.avg)} ${location.temperatureScale}.")
     }
     state.lastAvg = r.avg.toString()
 
@@ -297,16 +332,13 @@ def evaluate() {
 private String determineCondition(BigDecimal avg, boolean useHysteresis) {
     BigDecimal h = useHysteresis ? ((hysteresis ?: 0) as BigDecimal) : 0G
     String cur = state.condition ?: "normal"
-    if (highEnabled && highTemp != null) {
-        BigDecimal hi = highTemp as BigDecimal
-        if (avg > hi) return "high"
-        if (cur == "high" && avg > (hi - h)) return "high"
-    }
-    if (lowEnabled && lowTemp != null) {
-        BigDecimal lo = lowTemp as BigDecimal
-        if (avg < lo) return "low"
-        if (cur == "low" && avg < (lo + h)) return "low"
-    }
+    BigDecimal hi = (highEnabled && highTemp != null) ? (highTemp as BigDecimal) : null
+    BigDecimal lo = (lowEnabled && lowTemp != null) ? (lowTemp as BigDecimal) : null
+    // Hard limits first, so a large hysteresis can never hold "high" below the low limit (or vice versa)
+    if (hi != null && avg > hi) return "high"
+    if (lo != null && avg < lo) return "low"
+    if (hi != null && cur == "high" && avg > (hi - h)) return "high"
+    if (lo != null && cur == "low" && avg < (lo + h)) return "low"
     return "normal"
 }
 
@@ -433,9 +465,13 @@ private Map getReadings() {
     sensors?.each { d ->
         def t = d.currentValue("temperature")
         if (t == null) return
-        def st = d.currentState("temperature")
-        boolean stale = staleMs > 0 && st?.date && (now() - st.date.time) > staleMs
-        all << [name: d.displayName, temp: (t as BigDecimal), stale: stale, updated: st?.date]
+        // Many drivers skip events when the value doesn't change, so a steady sensor's last temperature
+        // event can be hours old. Use the device's last activity (any report) for staleness instead.
+        Date seen = null
+        try { seen = d.getLastActivity() } catch (e) { }
+        if (!seen) seen = d.currentState("temperature")?.date
+        boolean stale = staleMs > 0 && seen && (now() - seen.time) > staleMs
+        all << [name: d.displayName, temp: (t as BigDecimal), stale: stale, updated: seen]
     }
     List valid = all.findAll { !it.stale }
     BigDecimal avg = null
@@ -541,7 +577,7 @@ private void sendAll(String msg) {
     if (!msg) return
     notifyDevices?.each { it.deviceNotification(msg) }
     if (twilioEnabled) {
-        sendTwilio(msg)
+        sendTwilio(smsPlain != false ? smsText(msg) : msg)
     } else if (notifyDevices) {
         state.lastSendResult = "Sent to notification devices at ${new Date().format('MMM d h:mm a', location.timeZone)}"
     } else {
@@ -558,7 +594,8 @@ private void sendTwilio(String msg) {
     }
     String sid = twilioSid.trim()
     String from = twilioFrom.trim()
-    String auth = "${sid}:${twilioToken.trim()}".bytes.encodeBase64().toString()
+    String user = twilioKeySid?.trim() ?: sid      // API Key SID if provided, else Account SID
+    String auth = "${user}:${twilioToken.trim()}".bytes.encodeBase64().toString()
     String fromParam = from.startsWith("MG") ? "MessagingServiceSid" : "From"
 
     twilioTo.split(",")*.trim().findAll { it }.each { String to ->
@@ -571,22 +608,69 @@ private void sendTwilio(String msg) {
             body              : body,
             timeout           : 20
         ]
-        logDebug "Twilio -> ${to}"
-        asynchttpPost("twilioResponse", params, [to: to])
+        logDebug "Twilio -> ${mask(to)}"
+        asynchttpPost("twilioResponse", params, [to: to, msg: msg])
     }
 }
 
 def twilioResponse(resp, data) {
     String stamp = new Date().format("MMM d h:mm a", location.timeZone)
+    String to = mask(data?.to)
+    Map results = (state.smsResults ?: [:]) as Map
     if (resp.status in [200, 201]) {
-        logInfo "SMS sent to ${data?.to}"
-        state.lastSendResult = "SMS sent to ${data?.to} at ${stamp}"
+        logInfo "SMS sent to ${to}"
+        results[to] = "sent ${stamp}"
+        state.lastSendResult = "SMS sent at ${stamp}"
     } else {
         String err = ""
         try { err = resp.getErrorData() } catch (e) { err = resp.status.toString() }
-        log.error "${app.label}: Twilio error ${resp.status} sending to ${data?.to}: ${err}"
-        state.lastSendResult = "Twilio error ${resp.status} to ${data?.to} at ${stamp}: ${err}"
+        log.error "${app.label}: Twilio error ${resp.status} sending to ${to}: ${err}"
+        results[to] = "FAILED ${stamp} (HTTP ${resp.status})"
+        state.lastSendResult = "Twilio error ${resp.status} to ${to} at ${stamp}: ${err}"
+        // Make sure a failed text doesn't go unnoticed
+        notifyDevices?.each { it.deviceNotification("${app.label}: SMS to ${to} failed (HTTP ${resp.status}). Message: ${data?.msg}") }
     }
+    state.smsResults = results
+}
+
+private String mask(String phone) {
+    if (!phone) return ""
+    String p = phone.trim()
+    return p.length() > 4 ? "***" + p[-4..-1] : p
+}
+
+// Swap characters outside the GSM-7 SMS alphabet; one such character makes Twilio send the whole text as UCS-2
+private String smsText(String s) {
+    if (!s) return s
+    return s.replace("°", "").replace("\u2013", "-").replace("\u2014", "-").replace("\u2022", "-")
+            .replace("\u2018", "'").replace("\u2019", "'").replace("\u201C", '"').replace("\u201D", '"')
+            .replace("\u2026", "...").replace("\u00A0", " ")
+}
+
+private List limitWarnings() {
+    List w = []
+    if (highEnabled && lowEnabled && highTemp != null && lowTemp != null && (highTemp as BigDecimal) <= (lowTemp as BigDecimal)) {
+        w << "the high limit must be above the low limit."
+    }
+    if (highEnabled && lowEnabled && highTemp != null && lowTemp != null && hysteresis &&
+        (hysteresis as BigDecimal) >= ((highTemp as BigDecimal) - (lowTemp as BigDecimal))) {
+        w << "hysteresis is as large as the gap between the limits; use a smaller value."
+    }
+    if (!highEnabled && !lowEnabled) w << "no limits are turned on, so no alerts will be sent."
+    return w
+}
+
+private List twilioWarnings() {
+    List w = []
+    if (twilioSid && !(twilioSid.trim() ==~ /AC[0-9a-fA-F]{32}/)) w << "Account SID should be AC followed by 32 characters."
+    if (twilioKeySid && !(twilioKeySid.trim() ==~ /SK[0-9a-fA-F]{32}/)) w << "API Key SID should be SK followed by 32 characters."
+    if (twilioFrom && !(twilioFrom.trim() ==~ /\+[1-9]\d{6,14}/ || twilioFrom.trim() ==~ /MG[0-9a-fA-F]{32}/)) {
+        w << "From should be a number like +15551234567 or a Messaging Service SID (MG...)."
+    }
+    twilioTo?.split(",")*.trim()?.findAll { it }?.each { n ->
+        if (!(n ==~ /\+[1-9]\d{6,14}/)) w << "'${escapeHtml(n)}' isn't in +15551234567 format."
+    }
+    return w
 }
 
 private String enc(String s) { URLEncoder.encode(s ?: "", "UTF-8") }
@@ -633,11 +717,12 @@ private String statusHtml() {
     TimeZone tz = location.timeZone
     String s = "<b>Average:</b> ${fmt(r.avg)}°${u} &nbsp; <b>Status:</b> <span style='color:${color}'>${statusWord(cond)}</span>"
     s += "<br><b>Alert window open now:</b> ${inWindow() ? 'Yes' : 'No'}"
+    if (state.sensorsDown) s += "<br><span style='color:#c62828'><b>Too few sensors reporting – monitoring paused</b></span>"
+    (limitWarnings() + (twilioEnabled ? twilioWarnings() : [])).each { s += "<br><span style='color:#c62828'><b>Check:</b> ${it}</span>" }
     if (cond != "normal") {
-        s += "<br><b>Alerts sent this event:</b> ${state.alertCount ?: 0}"
-        if (state.lastAlertAt) s += " (last ${new Date(state.lastAlertAt as long).format('MMM d h:mm a', tz)})"
         int max = effectiveMax()
-        s += max > 0 ? " of ${max}" : " (no limit)"
+        s += "<br><b>Alerts sent this event:</b> ${state.alertCount ?: 0}" + (max > 0 ? " of ${max}" : " (no limit)")
+        if (state.lastAlertAt) s += " – last ${new Date(state.lastAlertAt as long).format('MMM d h:mm a', tz)}"
         if (state.repeatsDone) s += "<br><i>Message limit reached</i>"
         if (dailyCapReached()) s += "<br><i>Daily cap reached</i>"
     }
