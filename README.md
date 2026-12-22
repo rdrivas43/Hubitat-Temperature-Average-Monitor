@@ -2,7 +2,7 @@
 
 A Hubitat Elevation app that averages a group of temperature sensors and sends alerts by Twilio SMS and/or Hubitat notification devices when the average goes above or below limits you set.
 
-**Current version:** 1.3.0 (2026-12-19)
+**Current version:** 1.4.0 (2026-12-21)
 
 ## Features
 
@@ -10,13 +10,14 @@ A Hubitat Elevation app that averages a group of temperature sensors and sends a
 - Optional virtual child device showing the live average
 - High and/or low limits with hysteresis to prevent repeated alerts at the limit
 - Custom alert and back-to-normal messages with placeholders, including per-device values
-- Alert window by time of day (overnight OK), days of week and modes
+- Alert window by time of day (overnight OK; hours after midnight count as the day the window opened), days of week and modes
 - Delay before the first alert
 - Messages per event (1, a set number, or until back to normal), repeat interval and time limit
 - Daily message cap per monitor
 - Twilio SMS to multiple numbers, from a Twilio number or Messaging Service SID, using an API Key (recommended) or Auth Token
 - SMS-friendly text option so alerts are not sent as costlier Unicode SMS
-- Alert when too few sensors are reporting, and when they come back
+- Failed texts are retried twice (after 1 and 5 minutes), and Twilio is checked to see whether each text was delivered; final failures go to your notification devices
+- Alert when any single sensor stops reporting, or when too few are left to monitor, and when they come back
 - Settings checks for limits, Twilio SIDs and phone numbers
 - Current temperature display: large color-coded average, range bar against your limits, and a tile for each sensor with its last update time
 - Test button and live status page
@@ -52,10 +53,11 @@ A Hubitat Elevation app that averages a group of temperature sensors and sends a
 
 ## Twilio setup
 
-You need your Twilio **Account SID** and a Twilio phone number (or Messaging Service SID). For credentials, create a Standard **API Key** in the Twilio Console and enter its SID (SK...) and secret; it can be revoked on its own without changing your main Auth Token. The Auth Token also works if you leave the API Key SID blank. Enter phone numbers in E.164 format, e.g. `+15551234567`. Use the **Send test message** button on the Notifications page; any Twilio error appears under "Last result."
+You need your Twilio **Account SID** and a Twilio phone number (or Messaging Service SID). For credentials, create a Standard **API Key** in the Twilio Console and enter its SID (SK...) and secret; it can be revoked on its own without changing your main Auth Token. The Auth Token also works if you leave the API Key SID blank. Enter phone numbers in E.164 format, e.g. `+15551234567`. Use the **Send test message** button on the Notifications page; any Twilio error appears under "Last result." Delivery is confirmed about a minute later; reopen the page to see it.
 
 ## Version history
 
+- **1.4.0** (2026-12-21) – Fixes: overnight alert windows, unlimited messages when the schedule page was never opened, raising the message limit mid-event, phone numbers in logged Twilio errors, over-long test messages. Adds: retry of failed texts, Twilio delivery check, single-sensor dropout alert, 10-minute grace for sensor notices (which now follow the alert window and daily cap), 180-minute stale default for new monitors, more settings checks, `importUrl`. Less polling and fewer state writes
 - **1.3.0** (2026-12-19) – Bug fixes (hysteresis, polling after settings save, stale detection, duplicate alerts), Twilio API Key support, SMS-friendly text, masked numbers in logs, per-recipient results, push fallback when SMS fails, settings validation, sensors-offline alert
 - **1.2.0** (2026-12-19) – Current temperature display on the main page (average card, range bar, per-sensor tiles, Refresh button)
 - **1.1.0** (2026-12-19) – Messages-per-event setting (replaces repeat toggle), daily message cap, "X of Y" alert count on status page, version info

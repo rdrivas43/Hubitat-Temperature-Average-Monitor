@@ -19,6 +19,12 @@
  *  Install multiple times for multiple sensor groups.
  *
  *  Version history
+ *   1.4.0  2026-12-21  Fixes: overnight alert windows (incl. day-of-week after midnight); monitors set up without
+ *                      opening the schedule page sent unlimited messages; raising the message limit mid-event
+ *                      was ignored; full phone numbers could appear in logged Twilio errors; long test messages.
+ *                      Adds: retry of failed texts, real Twilio delivery check, alert when a single sensor stops
+ *                      reporting, 10-minute grace + daily cap + alert window for sensor notices, new 3-hour stale
+ *                      default, more settings checks, importUrl. Lighter: less polling and fewer state writes
  *   1.3.0  2026-12-19  Fixes: hysteresis could hold "high" below the low limit; fast polling lost after
  *                      saving settings mid-alert; steady sensors wrongly marked stale; duplicate alerts
  *                      from simultaneous events (singleThreaded + debounce). Adds: Twilio API Key support,
@@ -32,8 +38,13 @@
  *   1.0.0  2026-12-19  Initial release
  */
 
-String appVersion() { return "1.3.0" }
-String appVersionDate() { return "2026-12-19" }
+String appVersion() { return "1.4.0" }
+String appVersionDate() { return "2026-12-21" }
+
+int staleDefault()       { return 180 }             // minutes
+long offlineGraceMs()    { return 10 * 60000L }     // how long a sensor problem must last before a notice goes out
+List retryDelays()       { return [60, 300] }       // seconds before each retry of a failed text
+List deliveryChecks()    { return [60, 300] }       // seconds before each look-up of a text's delivery status
 
 definition(
     name: "Temperature Average Monitor",
@@ -44,6 +55,7 @@ definition(
     iconUrl: "",
     iconX2Url: "",
     iconX3Url: "",
+    importUrl: "https://raw.githubusercontent.com/rdrivas43/Hubitat-Temperature-Average-Monitor/main/Temperature_Average_Monitor.groovy",
     singleInstance: false,
     singleThreaded: true
 )
@@ -62,9 +74,10 @@ preferences {
 
 def mainPage() {
     dynamicPage(name: "mainPage", title: "<b>Temperature Average Monitor</b>", install: true, uninstall: true) {
+        Map r = getReadings()
         if (sensors) {
             section() {
-                paragraph displayHtml()
+                paragraph displayHtml(r)
                 input "btnRefresh", "button", title: "Refresh"
             }
         }
@@ -72,7 +85,7 @@ def mainPage() {
             label title: "Name this monitor", required: true, defaultValue: "Temperature Monitor"
         }
         section("<b>Alert status</b>") {
-            paragraph statusHtml()
+            paragraph statusHtml(r)
         }
         section("<b>Setup</b>") {
             href "sensorsPage",  title: "1. Sensors",                 description: sensorsSummary()
@@ -96,14 +109,19 @@ def sensorsPage() {
             input "sensors", "capability.temperatureMeasurement", title: "Temperature sensors to average",
                   multiple: true, required: true, submitOnChange: true
             input "staleMinutes", "number", title: "Ignore a sensor if it hasn't reported in this many minutes (0 = never ignore)",
-                  defaultValue: 0, range: "0..10080"
+                  defaultValue: staleDefault(), range: "0..10080", submitOnChange: true
+            paragraph "<small>Use a time longer than your slowest sensor's normal check-in. 180 suits most; some battery sensors check in only every few hours.</small>"
             input "minSensors", "number", title: "Minimum valid sensors required to evaluate",
-                  defaultValue: 1, range: "1..100"
+                  defaultValue: 1, range: "1..100", submitOnChange: true
             input "decimals", "enum", title: "Decimal places", options: ["0", "1", "2"], defaultValue: "1"
             input "createChild", "bool", title: "Create a virtual device that shows the average temperature",
                   defaultValue: false
             input "offlineAlert", "bool", title: "Alert when too few sensors are reporting (and when they're back)",
                   defaultValue: true
+            input "dropoutAlert", "bool", title: "Alert when any single sensor stops reporting (and when it's back)",
+                  defaultValue: true
+            paragraph "<small>Sensor notices wait until the problem has lasted 10 minutes, are only sent inside the alert window, and count toward the daily cap.</small>"
+            sensorWarnings().each { paragraph "<span style='color:#c62828'><b>Check:</b> ${it}</span>" }
         }
         if (sensors) {
             section("<b>Current readings</b>") { paragraph readingsHtml(getReadings()) }
@@ -167,7 +185,7 @@ def schedulePage() {
         section("<b>How many messages</b>") {
             input "maxAlerts", "number", title: "Messages to send per event, including the first (1 = just one, 0 = keep sending until back to normal)",
                   defaultValue: 3, range: "0..1000", required: true, submitOnChange: true
-            input "dailyLimit", "number", title: "Daily cap – most alert messages this monitor may send per day, across all events (0 = no cap)",
+            input "dailyLimit", "number", title: "Daily cap – most alert messages and sensor notices this monitor may send per day (0 = no cap)",
                   defaultValue: 0, range: "0..1000"
             if (state.dayCount) paragraph "<small>Alert messages sent today: ${state.dayKey == todayKey() ? state.dayCount : 0}</small>"
         }
@@ -210,7 +228,8 @@ def notifyPage() {
             input "btnTest", "button", title: "Send test message"
             if (state.lastSendResult) paragraph "<b>Last result:</b> ${escapeHtml(state.lastSendResult)}"
             if (state.smsResults) {
-                paragraph "<small>" + state.smsResults.collect { k, v -> "${escapeHtml(k)}: ${escapeHtml(v)}" }.join("<br>") + "</small>"
+                paragraph "<small>" + state.smsResults.collect { k, v -> "${escapeHtml(mask(k))}: ${escapeHtml(v)}" }.join("<br>") + "</small>"
+                paragraph "<small>Delivery is confirmed about a minute after sending; reopen this page to see it.</small>"
             }
         }
     }
@@ -229,6 +248,7 @@ def updated() {
     logDebug "updated"
     unsubscribe()
     unschedule()
+    state.repeatsDone = false      // re-check against the limits, which may just have been raised
     initialize()
 }
 
@@ -238,7 +258,8 @@ def uninstalled() {
 
 def initialize() {
     logInfo "Initializing v${appVersion()}"
-    state.version = appVersion()
+    ["version", "lastAvg", "sensorsDown"].each { state.remove(it) }     // no longer used
+    pruneState()
     if (!state.condition) resetEvent()
     state.fastPoll = false
     if (sensors) subscribe(sensors, "temperature", tempHandler)
@@ -247,6 +268,15 @@ def initialize() {
     runEvery5Minutes("evaluate")      // catches stale sensors & window changes
     if (logEnable) runIn(1800, "logsOff")
     evaluate()
+}
+
+// Drop saved entries for phone numbers and sensors that are no longer selected
+private void pruneState() {
+    List to = recipients()
+    List ids = sensors?.collect { it.id.toString() } ?: []
+    if (state.smsResults) state.smsResults = state.smsResults.findAll { k, v -> k in to }
+    if (state.dropped)    state.dropped    = state.dropped.findAll { k, v -> k in ids }
+    if (state.dropDays)   state.dropDays   = state.dropDays.findAll { k, v -> k in ids }
 }
 
 def logsOff() {
@@ -290,22 +320,14 @@ def evaluate() {
     Map r = getReadings()
     updateChild(r)
 
+    if (!sensors) return
     int needed = (minSensors ?: 1) as int
     if (r.avg == null || r.valid.size() < needed) {
-        logDebug "Not enough valid sensors (${r.valid.size()}/${needed}); skipping evaluation"
-        if (!state.sensorsDown) {
-            state.sensorsDown = true
-            log.warn "${app.label}: only ${r.valid.size()} of ${needed} required sensors reporting"
-            if (offlineAlert != false) sendAll("${app.label}: only ${r.valid.size()} of ${needed} required temperature sensors are reporting. Monitoring paused.")
-        }
+        handleTooFewSensors(r, needed)
         return
     }
-    if (state.sensorsDown) {
-        state.sensorsDown = false
-        logInfo "Enough sensors reporting again"
-        if (offlineAlert != false) sendAll("${app.label}: sensors reporting again. Average ${fmt(r.avg)} ${location.temperatureScale}.")
-    }
-    state.lastAvg = r.avg.toString()
+    if (state.downSince) handleSensorsBack(r)
+    checkDropouts(r)
 
     String prev = state.condition ?: "normal"
     String cond = determineCondition(r.avg, true)
@@ -327,6 +349,88 @@ def evaluate() {
     }
 
     if (cond != "normal") checkAlert(cond, r)
+}
+
+private void handleTooFewSensors(Map r, int needed) {
+    logDebug "Not enough valid sensors (${r.valid.size()}/${needed}); skipping evaluation"
+    long n = now()
+    if (!state.downSince) {
+        state.downSince = n
+        state.downAlerted = false
+        log.warn "${app.label}: only ${r.valid.size()} of ${needed} required sensors reporting"
+    }
+    if (offlineAlert == false || state.downAlerted) return
+    if (n - (state.downSince as long) < offlineGraceMs() - 5000L) return
+    if (!inWindow() || dailyCapReached()) return
+    state.downAlerted = true
+    countMessage()
+    String names = r.all.findAll { it.stale }.collect { it.name }.join(", ")
+    sendAll("${app.label}: only ${r.valid.size()} of ${needed} required temperature sensors are reporting. Monitoring paused." +
+            (names ? " Not reporting: ${names}." : ""))
+}
+
+private void handleSensorsBack(Map r) {
+    boolean told = state.downAlerted
+    state.remove("downSince")
+    state.remove("downAlerted")
+    logInfo "Enough sensors reporting again"
+    if (told && offlineAlert != false) {
+        countMessage()
+        sendAll("${app.label}: sensors reporting again. Average ${fmt(r.avg)} ${location.temperatureScale}.")
+    }
+}
+
+// Notices for individual sensors that drop out while the rest keep the average going.
+// At most one notice per sensor per day, so a sensor hovering around the stale limit can't flood you.
+private void checkDropouts(Map r) {
+    Map dropped = (state.dropped ?: [:]) as Map
+    List stale = r.all.findAll { it.stale }
+    if (!dropped && !stale) return
+
+    long n = now()
+    String today = todayKey()
+    Map days = (state.dropDays ?: [:]) as Map
+    boolean changed = false
+    boolean maySend = dropoutAlert != false && inWindow() && !dailyCapReached()
+
+    List due = []
+    stale.each { s ->
+        if (!dropped[s.id]) {
+            dropped[s.id] = [name: s.name, since: n, told: false]
+            changed = true
+            log.warn "${app.label}: ${s.name} stopped reporting; leaving it out of the average"
+        }
+        Map rec = dropped[s.id] as Map
+        if (maySend && !rec.told && days[s.id] != today && n - (rec.since as long) >= offlineGraceMs() - 5000L) {
+            rec.told = true
+            days[s.id] = today
+            changed = true
+            due << "${s.name} (last seen ${timeAgo(s.updated)})"
+        }
+    }
+
+    List staleIds = stale.collect { it.id }
+    List back = []
+    dropped.keySet().findAll { !(it in staleIds) }.each { id ->
+        Map rec = dropped[id] as Map
+        logInfo "${rec.name} is reporting again"
+        if (rec.told) back << rec.name
+        dropped.remove(id)
+        changed = true
+    }
+
+    if (changed) {
+        state.dropped = dropped
+        state.dropDays = days
+    }
+    if (due) {
+        countMessage()
+        sendAll("${app.label}: not reporting: ${due.join(', ')}. Average now uses ${r.valid.size()} sensor(s).")
+    }
+    if (back && dropoutAlert != false) {
+        countMessage()
+        sendAll("${app.label}: reporting again: ${back.join(', ')}.")
+    }
 }
 
 private String determineCondition(BigDecimal avg, boolean useHysteresis) {
@@ -373,6 +477,7 @@ private void checkAlert(String cond, Map r) {
 
     if ((max > 0 && count >= max) || (durMs > 0 && n - first >= durMs)) {
         state.repeatsDone = true
+        stopFastPoll()     // sensor events and the 5-minute check are enough to catch the recovery
         logInfo "Repeat limit reached; no more alerts until the average returns to normal"
         return
     }
@@ -390,11 +495,15 @@ private void sendAlert(String cond, Map r) {
     state.alertCount = ((state.alertCount ?: 0) as int) + 1
     state.lastAlertAt = n
     if (!state.firstAlertAt) state.firstAlertAt = n
+    countMessage()
+    logInfo "Sending alert #${state.alertCount}: ${msg}"
+    sendAll(msg)
+}
+
+private void countMessage() {
     String key = todayKey()
     state.dayCount = (state.dayKey == key ? ((state.dayCount ?: 0) as int) : 0) + 1
     state.dayKey = key
-    logInfo "Sending alert #${state.alertCount}: ${msg}"
-    sendAll(msg)
 }
 
 private void handleRecovery(String prev, Map r) {
@@ -417,10 +526,12 @@ private void resetEvent() {
     state.repeatsDone = false
 }
 
-// Messages per event. Falls back to the old "repeat" toggle for monitors set up before this option existed.
+// Messages per event. A blank setting means the schedule page was never opened: use the old "repeat" toggle
+// if this monitor has one, otherwise the default shown on that page.
 private int effectiveMax() {
     if (settings.maxAlerts != null) return settings.maxAlerts as int
-    return (settings.repeatEnabled == false) ? 1 : 0
+    if (settings.repeatEnabled != null) return settings.repeatEnabled ? 0 : 1
+    return 3
 }
 
 private String todayKey() { new Date().format("yyyy-MM-dd", location.timeZone) }
@@ -444,24 +555,34 @@ private void stopFastPoll() {
     state.fastPoll = false
 }
 
+// Compares clock times only, so windows can cross midnight. The hours after midnight belong to the day
+// the window opened: a Friday 10 PM - 6 AM window runs until 6 AM Saturday.
 private boolean inWindow() {
-    TimeZone tz = location.timeZone
-    Date nowDate = new Date()
-    if (days && !(nowDate.format("EEEE", tz) in days)) return false
     if (modes && !(location.mode in modes)) return false
+    TimeZone tz = location.timeZone
+    Date dayDate = new Date(now())
     if (startTime && endTime) {
-        return timeOfDayIsBetween(toDateTime(startTime), toDateTime(endTime), nowDate, tz)
+        String from = toDateTime(startTime).format("HHmm", tz)
+        String until = toDateTime(endTime).format("HHmm", tz)
+        String cur = dayDate.format("HHmm", tz)
+        if (from < until && (cur < from || cur >= until)) return false
+        if (from > until) {
+            if (cur < from && cur >= until) return false
+            if (cur < until) dayDate = dayDate - 1
+        }
     }
-    return true
+    return !days || (dayDate.format("EEEE", tz) in days)
 }
 
 /* ============================================================
  *  READINGS
  * ============================================================ */
 
+private long staleLimit() { (settings.staleMinutes != null ? settings.staleMinutes : staleDefault()) as long }
+
 private Map getReadings() {
     List all = []
-    long staleMs = ((staleMinutes ?: 0) as long) * 60000L
+    long staleMs = staleLimit() * 60000L
     sensors?.each { d ->
         def t = d.currentValue("temperature")
         if (t == null) return
@@ -471,7 +592,7 @@ private Map getReadings() {
         try { seen = d.getLastActivity() } catch (e) { }
         if (!seen) seen = d.currentState("temperature")?.date
         boolean stale = staleMs > 0 && seen && (now() - seen.time) > staleMs
-        all << [name: d.displayName, temp: (t as BigDecimal), stale: stale, updated: seen]
+        all << [id: d.id.toString(), name: d.displayName, temp: (t as BigDecimal), stale: stale, updated: seen]
     }
     List valid = all.findAll { !it.stale }
     BigDecimal avg = null
@@ -538,8 +659,11 @@ private String buildMessage(String template, String cond, Map r) {
         v != null ? v.toString() : "n/a"
     }
 
-    return msg.length() > 1600 ? msg.substring(0, 1597) + "..." : msg
+    return clip(msg)
 }
+
+// Twilio rejects messages over 1600 characters
+private String clip(String s) { (s && s.length() > 1600) ? s.substring(0, 1597) + "..." : s }
 
 private findSensor(String name) {
     String n = name?.trim()?.toLowerCase()
@@ -575,9 +699,10 @@ private String placeholderHelp() {
 
 private void sendAll(String msg) {
     if (!msg) return
+    msg = clip(msg)
     notifyDevices?.each { it.deviceNotification(msg) }
     if (twilioEnabled) {
-        sendTwilio(smsPlain != false ? smsText(msg) : msg)
+        sendTwilio(smsPlain != false ? clip(smsText(msg)) : msg)
     } else if (notifyDevices) {
         state.lastSendResult = "Sent to notification devices at ${new Date().format('MMM d h:mm a', location.timeZone)}"
     } else {
@@ -587,50 +712,127 @@ private void sendAll(String msg) {
 }
 
 private void sendTwilio(String msg) {
-    if (!twilioSid || !twilioToken || !twilioFrom || !twilioTo) {
+    if (!twilioReady()) {
         log.warn "${app.label}: Twilio settings incomplete"
         state.lastSendResult = "Twilio settings incomplete"
         return
     }
+    recipients().each { String to -> postSms([to: to, msg: msg, tries: 0]) }
+}
+
+private boolean twilioReady() { twilioSid && twilioToken && twilioFrom && recipients() }
+
+private List recipients() { (twilioTo?.split(",")*.trim()?.findAll { it } ?: []).unique() }
+
+private Map twilioRequest(String path) {
     String sid = twilioSid.trim()
-    String from = twilioFrom.trim()
     String user = twilioKeySid?.trim() ?: sid      // API Key SID if provided, else Account SID
     String auth = "${user}:${twilioToken.trim()}".bytes.encodeBase64().toString()
-    String fromParam = from.startsWith("MG") ? "MessagingServiceSid" : "From"
+    return [
+        uri        : "https://api.twilio.com/2010-04-01/Accounts/${sid}/${path}",
+        headers    : [Authorization: "Basic ${auth}"],
+        contentType: "application/json",
+        timeout    : 20
+    ]
+}
 
-    twilioTo.split(",")*.trim().findAll { it }.each { String to ->
-        String body = "To=${enc(to)}&${fromParam}=${enc(from)}&Body=${enc(msg)}"
-        Map params = [
-            uri               : "https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json",
-            headers           : [Authorization: "Basic ${auth}"],
-            requestContentType: "application/x-www-form-urlencoded",
-            contentType       : "application/json",
-            body              : body,
-            timeout           : 20
-        ]
-        logDebug "Twilio -> ${mask(to)}"
-        asynchttpPost("twilioResponse", params, [to: to, msg: msg])
-    }
+// job: to, msg, tries (retries used so far)
+private void postSms(Map job) {
+    String from = twilioFrom.trim()
+    String fromParam = from.startsWith("MG") ? "MessagingServiceSid" : "From"
+    Map params = twilioRequest("Messages.json")
+    params.requestContentType = "application/x-www-form-urlencoded"
+    params.body = "To=${enc(job.to)}&${fromParam}=${enc(from)}&Body=${enc(job.msg)}".toString()
+    logDebug "Twilio -> ${mask(job.to)}"
+    asynchttpPost("twilioResponse", params, job)
+}
+
+def retrySms(Map job) {
+    if (!twilioEnabled || !twilioReady() || !(job.to in recipients())) return     // settings changed meanwhile
+    logInfo "Retrying SMS to ${mask(job.to)}"
+    postSms(job)
 }
 
 def twilioResponse(resp, data) {
-    String stamp = new Date().format("MMM d h:mm a", location.timeZone)
-    String to = mask(data?.to)
-    Map results = (state.smsResults ?: [:]) as Map
-    if (resp.status in [200, 201]) {
-        logInfo "SMS sent to ${to}"
-        results[to] = "sent ${stamp}"
-        state.lastSendResult = "SMS sent at ${stamp}"
-    } else {
-        String err = ""
-        try { err = resp.getErrorData() } catch (e) { err = resp.status.toString() }
-        log.error "${app.label}: Twilio error ${resp.status} sending to ${to}: ${err}"
-        results[to] = "FAILED ${stamp} (HTTP ${resp.status})"
-        state.lastSendResult = "Twilio error ${resp.status} to ${to} at ${stamp}: ${err}"
-        // Make sure a failed text doesn't go unnoticed
-        notifyDevices?.each { it.deviceNotification("${app.label}: SMS to ${to} failed (HTTP ${resp.status}). Message: ${data?.msg}") }
+    int code = (resp.status ?: 0) as int
+    String to = mask(data.to)
+    if (code in [200, 201]) {
+        String msgSid = null
+        try { msgSid = resp.getJson()?.sid } catch (e) { logDebug "Couldn't read Twilio's reply: ${e}" }
+        logInfo "SMS to ${to} accepted by Twilio"
+        smsResult(data.to, "accepted, checking delivery", "SMS to ${to} accepted by Twilio")
+        // Accepted isn't delivered: Twilio or the carrier can still block it, so look up the outcome shortly
+        if (msgSid) runIn(deliveryChecks()[0] as int, "checkDelivery",
+                          [overwrite: false, data: [to: data.to, msg: data.msg, sid: msgSid, checks: 1]])
+        return
     }
+
+    String err = twilioError(resp)
+    int tries = (data.tries ?: 0) as int
+    // 408 is also what a hub without internet gets. A rare duplicate text beats a missed alert.
+    boolean temporary = code == 0 || code == 408 || code == 429 || code >= 500
+    if (temporary && tries < retryDelays().size()) {
+        int wait = retryDelays()[tries] as int
+        log.warn "${app.label}: Twilio error ${code} sending to ${to}: ${err}. Retrying in ${wait} seconds"
+        smsResult(data.to, "failed (HTTP ${code}), retrying", "Twilio error ${code} to ${to}, retrying")
+        runIn(wait, "retrySms", [overwrite: false, data: [to: data.to, msg: data.msg, tries: tries + 1]])
+        return
+    }
+    smsFailed(data, "HTTP ${code}: ${err}")
+}
+
+def checkDelivery(Map job) {
+    if (!twilioReady()) return
+    asynchttpGet("deliveryResponse", twilioRequest("Messages/${job.sid}.json"), job)
+}
+
+def deliveryResponse(resp, data) {
+    String to = mask(data.to)
+    int checks = (data.checks ?: 1) as int
+    Map m = [:]
+    if (resp.status == 200) {
+        try { m = (resp.getJson() ?: [:]) as Map } catch (e) { logDebug "Couldn't read delivery status: ${e}" }
+    }
+    if (m.status == "delivered") {
+        logInfo "SMS to ${to} delivered"
+        smsResult(data.to, "delivered", "SMS to ${to} delivered")
+    } else if (m.status in ["failed", "undelivered"]) {
+        String hint = (m.error_code?.toString() == "30034") ? " - this Twilio number isn't registered for US texting (A2P 10DLC)" : ""
+        smsFailed(data, "${m.status}, Twilio error ${m.error_code ?: 'unknown'}${hint}")
+    } else if (checks < deliveryChecks().size()) {
+        runIn(deliveryChecks()[checks] as int, "checkDelivery",
+              [overwrite: false, data: [to: data.to, msg: data.msg, sid: data.sid, checks: checks + 1]])
+    } else {
+        String why = m.status ? "Twilio status: ${m.status}" : "lookup returned HTTP ${resp.status}"
+        logDebug "SMS to ${to}: delivery not confirmed (${why})"
+        smsResult(data.to, "accepted, delivery not confirmed (${why})", "SMS to ${to} accepted, delivery not confirmed")
+    }
+}
+
+// Final failure: record it and make sure it doesn't go unnoticed
+private void smsFailed(data, String reason) {
+    String to = mask(data.to)
+    log.error "${app.label}: SMS to ${to} failed (${reason})"
+    smsResult(data.to, "FAILED (${reason})", "SMS to ${to} FAILED (${reason})")
+    notifyDevices?.each { it.deviceNotification(clip("${app.label}: SMS to ${to} failed (${reason}). Message: ${data.msg}")) }
+}
+
+private void smsResult(String to, String result, String summary) {
+    String stamp = new Date().format("MMM d h:mm a", location.timeZone)
+    Map results = (state.smsResults ?: [:]) as Map
+    results[to] = "${result} – ${stamp}".toString()
     state.smsResults = results
+    state.lastSendResult = "${summary} at ${stamp}".toString()
+}
+
+// Twilio's error text can contain full phone numbers, so mask them before logging
+private String twilioError(resp) {
+    String err = ""
+    try { err = resp.getErrorData() } catch (e) { }
+    if (!err) {
+        try { err = resp.getErrorMessage() } catch (e) { }
+    }
+    return (err ?: "no details").replaceAll(/(?:\+|%2B)\d{3,11}(\d{4})/, '***$1')
 }
 
 private String mask(String phone) {
@@ -645,6 +847,17 @@ private String smsText(String s) {
     return s.replace("°", "").replace("\u2013", "-").replace("\u2014", "-").replace("\u2022", "-")
             .replace("\u2018", "'").replace("\u2019", "'").replace("\u201C", '"').replace("\u201D", '"')
             .replace("\u2026", "...").replace("\u00A0", " ")
+}
+
+private List sensorWarnings() {
+    List w = []
+    if (sensors && staleLimit() == 0) {
+        w << "sensors are never ignored, so one with a dead battery keeps its last reading in the average and no sensor notices are sent. 180 minutes is a good starting point."
+    }
+    if (sensors && ((minSensors ?: 1) as int) > sensors.size()) {
+        w << "the minimum number of sensors is higher than the number selected, so monitoring stays paused."
+    }
+    return w
 }
 
 private List limitWarnings() {
@@ -667,7 +880,7 @@ private List twilioWarnings() {
     if (twilioFrom && !(twilioFrom.trim() ==~ /\+[1-9]\d{6,14}/ || twilioFrom.trim() ==~ /MG[0-9a-fA-F]{32}/)) {
         w << "From should be a number like +15551234567 or a Messaging Service SID (MG...)."
     }
-    twilioTo?.split(",")*.trim()?.findAll { it }?.each { n ->
+    recipients().each { n ->
         if (!(n ==~ /\+[1-9]\d{6,14}/)) w << "'${escapeHtml(n)}' isn't in +15551234567 format."
     }
     return w
@@ -708,17 +921,16 @@ private void updateChild(Map r) {
  *  UI HELPERS
  * ============================================================ */
 
-private String statusHtml() {
+private String statusHtml(Map r) {
     if (!sensors) return "<i>No sensors selected yet.</i>"
-    Map r = getReadings()
     String u = location.temperatureScale
     String cond = state.condition ?: "normal"
     String color = cond == "normal" ? "green" : "red"
     TimeZone tz = location.timeZone
     String s = "<b>Average:</b> ${fmt(r.avg)}°${u} &nbsp; <b>Status:</b> <span style='color:${color}'>${statusWord(cond)}</span>"
     s += "<br><b>Alert window open now:</b> ${inWindow() ? 'Yes' : 'No'}"
-    if (state.sensorsDown) s += "<br><span style='color:#c62828'><b>Too few sensors reporting – monitoring paused</b></span>"
-    (limitWarnings() + (twilioEnabled ? twilioWarnings() : [])).each { s += "<br><span style='color:#c62828'><b>Check:</b> ${it}</span>" }
+    if (state.downSince) s += "<br><span style='color:#c62828'><b>Too few sensors reporting – monitoring paused</b></span>"
+    (sensorWarnings() + limitWarnings() + (twilioEnabled ? twilioWarnings() : [])).each { s += "<br><span style='color:#c62828'><b>Check:</b> ${it}</span>" }
     if (cond != "normal") {
         int max = effectiveMax()
         s += "<br><b>Alerts sent this event:</b> ${state.alertCount ?: 0}" + (max > 0 ? " of ${max}" : " (no limit)")
@@ -731,8 +943,7 @@ private String statusHtml() {
 
 /* ---------- Current temperature display ---------- */
 
-private String displayHtml() {
-    Map r = getReadings()
+private String displayHtml(Map r) {
     String u = "°${location.temperatureScale}"
     String cond = state.condition ?: "normal"
     Map colors = [normal: "#2e7d32", high: "#c62828", low: "#1565c0"]
