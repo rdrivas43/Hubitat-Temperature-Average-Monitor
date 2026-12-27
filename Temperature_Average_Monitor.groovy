@@ -19,6 +19,10 @@
  *  Install multiple times for multiple sensor groups.
  *
  *  Version history
+ *   1.4.1  2026-12-27  Fixes: "reporting again" notices could go out outside the alert window or over the daily cap
+ *                      (now held until allowed); a limit switched on but left blank gave no warning, and its field
+ *                      could be hidden on a new monitor; one failing notification device could stop the texts.
+ *                      Colors readable in the hub's dark mode (platform 2.5.3)
  *   1.4.0  2026-12-21  Fixes: overnight alert windows (incl. day-of-week after midnight); monitors set up without
  *                      opening the schedule page sent unlimited messages; raising the message limit mid-event
  *                      was ignored; full phone numbers could appear in logged Twilio errors; long test messages.
@@ -38,8 +42,8 @@
  *   1.0.0  2026-12-19  Initial release
  */
 
-String appVersion() { return "1.4.0" }
-String appVersionDate() { return "2026-12-21" }
+String appVersion() { return "1.4.1" }
+String appVersionDate() { return "2026-12-27" }
 
 int staleDefault()       { return 180 }             // minutes
 long offlineGraceMs()    { return 10 * 60000L }     // how long a sensor problem must last before a notice goes out
@@ -121,7 +125,7 @@ def sensorsPage() {
             input "dropoutAlert", "bool", title: "Alert when any single sensor stops reporting (and when it's back)",
                   defaultValue: true
             paragraph "<small>Sensor notices wait until the problem has lasted 10 minutes, are only sent inside the alert window, and count toward the daily cap.</small>"
-            sensorWarnings().each { paragraph "<span style='color:#c62828'><b>Check:</b> ${it}</span>" }
+            sensorWarnings().each { paragraph "<span style='color:#e0483a'><b>Check:</b> ${it}</span>" }
         }
         if (sensors) {
             section("<b>Current readings</b>") { paragraph readingsHtml(getReadings()) }
@@ -134,19 +138,19 @@ def limitsPage() {
     dynamicPage(name: "limitsPage", title: "<b>Limits & Messages</b>") {
         section("<b>Limits</b>") {
             input "highEnabled", "bool", title: "Alert when average is ABOVE a limit", defaultValue: true, submitOnChange: true
-            if (highEnabled) input "highTemp", "decimal", title: "High limit (${u})", required: true
+            if (highOn()) input "highTemp", "decimal", title: "High limit (${u})", required: true, submitOnChange: true
             input "lowEnabled", "bool", title: "Alert when average is BELOW a limit", defaultValue: true, submitOnChange: true
-            if (lowEnabled) input "lowTemp", "decimal", title: "Low limit (${u})", required: true
+            if (lowOn()) input "lowTemp", "decimal", title: "Low limit (${u})", required: true, submitOnChange: true
             input "hysteresis", "decimal", title: "Hysteresis (${u}) – how far back inside the limit before it counts as normal",
                   defaultValue: 1.0, range: "0..20"
-            limitWarnings().each { paragraph "<span style='color:#c62828'><b>Check:</b> ${it}</span>" }
+            limitWarnings().each { paragraph "<span style='color:#e0483a'><b>Check:</b> ${it}</span>" }
         }
         section("<b>Alert message</b>") {
             input "alertMessage", "textarea", title: "Out-of-range message", required: true, submitOnChange: true,
                   defaultValue: "ALERT %label%: Average temp is %avg%°%unit% - %status% (limit %limit%°%unit%). %devices%"
             input "recoveryEnabled", "bool", title: "Send a message when the average returns to normal",
                   defaultValue: true, submitOnChange: true
-            if (recoveryEnabled) {
+            if (recoveryEnabled != false) {
                 input "recoveryMessage", "textarea", title: "Back-to-normal message", submitOnChange: true,
                       defaultValue: "%label%: Average temp back to normal at %avg%°%unit% (out of range %duration% min)."
             }
@@ -155,7 +159,7 @@ def limitsPage() {
         if (sensors && alertMessage) {
             section("<b>Preview (using current readings)</b>") {
                 def r = getReadings()
-                String cond = (highEnabled ? "high" : (lowEnabled ? "low" : "normal"))
+                String cond = (highOn() ? "high" : (lowOn() ? "low" : "normal"))
                 paragraph "<b>Alert:</b> " + escapeHtml(buildMessage(alertMessage, cond, r))
                 if (recoveryEnabled && recoveryMessage) {
                     paragraph "<b>Recovery:</b> " + escapeHtml(buildMessage(recoveryMessage, "normal", r))
@@ -175,7 +179,7 @@ def schedulePage() {
                   options: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
             input "modes", "mode", title: "Only in these modes", multiple: true, required: false
             if ((startTime && !endTime) || (!startTime && endTime)) {
-                paragraph "<span style='color:#c62828'><b>Check:</b> set both a From and an Until time – one alone is ignored.</span>"
+                paragraph "<span style='color:#e0483a'><b>Check:</b> set both a From and an Until time – one alone is ignored.</span>"
             }
         }
         section("<b>Before the first alert</b>") {
@@ -217,7 +221,7 @@ def notifyPage() {
                 input "twilioTo", "text", title: "Send to (comma-separated, +1 format): +15551234567, +15559876543", required: true
                 input "smsPlain", "bool", title: "SMS-friendly text – drop ° and swap fancy punctuation so texts aren't sent as costlier Unicode SMS",
                       defaultValue: true
-                twilioWarnings().each { paragraph "<span style='color:#c62828'><b>Check:</b> ${it}</span>" }
+                twilioWarnings().each { paragraph "<span style='color:#e0483a'><b>Check:</b> ${it}</span>" }
             }
         }
         section("<b>Hubitat notification devices</b>") {
@@ -293,7 +297,7 @@ def appButtonHandler(String btn) {
         def r = getReadings()
         String cond = (r.avg != null) ? determineCondition(r.avg, false) : "normal"
         String tpl = alertMessage ?: "%label%: average %avg%°%unit%"
-        String msg = "TEST - " + buildMessage(tpl, cond == "normal" ? (highEnabled ? "high" : "low") : cond, r)
+        String msg = "TEST - " + buildMessage(tpl, cond == "normal" ? (highOn() ? "high" : "low") : cond, r)
         state.lastSendResult = "Sending test..."
         sendAll(msg)
     }
@@ -326,7 +330,7 @@ def evaluate() {
         handleTooFewSensors(r, needed)
         return
     }
-    if (state.downSince) handleSensorsBack(r)
+    if (state.downSince || state.downAlerted) handleSensorsBack(r)
     checkDropouts(r)
 
     String prev = state.condition ?: "normal"
@@ -355,8 +359,7 @@ private void handleTooFewSensors(Map r, int needed) {
     logDebug "Not enough valid sensors (${r.valid.size()}/${needed}); skipping evaluation"
     long n = now()
     if (!state.downSince) {
-        state.downSince = n
-        state.downAlerted = false
+        state.downSince = n       // downAlerted stays set if a "reporting again" notice is still waiting
         log.warn "${app.label}: only ${r.valid.size()} of ${needed} required sensors reporting"
     }
     if (offlineAlert == false || state.downAlerted) return
@@ -370,10 +373,13 @@ private void handleTooFewSensors(Map r, int needed) {
 }
 
 private void handleSensorsBack(Map r) {
+    if (state.downSince) {
+        state.remove("downSince")
+        logInfo "Enough sensors reporting again"
+    }
     boolean told = state.downAlerted
-    state.remove("downSince")
+    if (told && offlineAlert != false && (!inWindow() || dailyCapReached())) return    // held until it may be sent
     state.remove("downAlerted")
-    logInfo "Enough sensors reporting again"
     if (told && offlineAlert != false) {
         countMessage()
         sendAll("${app.label}: sensors reporting again. Average ${fmt(r.avg)} ${location.temperatureScale}.")
@@ -391,7 +397,8 @@ private void checkDropouts(Map r) {
     String today = todayKey()
     Map days = (state.dropDays ?: [:]) as Map
     boolean changed = false
-    boolean maySend = dropoutAlert != false && inWindow() && !dailyCapReached()
+    boolean canSend = inWindow() && !dailyCapReached()
+    boolean maySend = dropoutAlert != false && canSend
 
     List due = []
     stale.each { s ->
@@ -413,6 +420,7 @@ private void checkDropouts(Map r) {
     List back = []
     dropped.keySet().findAll { !(it in staleIds) }.each { id ->
         Map rec = dropped[id] as Map
+        if (rec.told && dropoutAlert != false && !canSend) return      // notice held until it may be sent
         logInfo "${rec.name} is reporting again"
         if (rec.told) back << rec.name
         dropped.remove(id)
@@ -436,8 +444,8 @@ private void checkDropouts(Map r) {
 private String determineCondition(BigDecimal avg, boolean useHysteresis) {
     BigDecimal h = useHysteresis ? ((hysteresis ?: 0) as BigDecimal) : 0G
     String cur = state.condition ?: "normal"
-    BigDecimal hi = (highEnabled && highTemp != null) ? (highTemp as BigDecimal) : null
-    BigDecimal lo = (lowEnabled && lowTemp != null) ? (lowTemp as BigDecimal) : null
+    BigDecimal hi = (highOn() && highTemp != null) ? (highTemp as BigDecimal) : null
+    BigDecimal lo = (lowOn() && lowTemp != null) ? (lowTemp as BigDecimal) : null
     // Hard limits first, so a large hysteresis can never hold "high" below the low limit (or vice versa)
     if (hi != null && avg > hi) return "high"
     if (lo != null && avg < lo) return "low"
@@ -700,7 +708,7 @@ private String placeholderHelp() {
 private void sendAll(String msg) {
     if (!msg) return
     msg = clip(msg)
-    notifyDevices?.each { it.deviceNotification(msg) }
+    pushAll(msg)
     if (twilioEnabled) {
         sendTwilio(smsPlain != false ? clip(smsText(msg)) : msg)
     } else if (notifyDevices) {
@@ -708,6 +716,13 @@ private void sendAll(String msg) {
     } else {
         state.lastSendResult = "No notification method configured"
         log.warn "${app.label}: no notification method configured"
+    }
+}
+
+// A problem with one device must not stop the others, or the texts that follow
+private void pushAll(String msg) {
+    notifyDevices?.each { d ->
+        try { d.deviceNotification(msg) } catch (e) { log.warn "${app.label}: notification to ${d.displayName} failed: ${e.message}" }
     }
 }
 
@@ -814,7 +829,7 @@ private void smsFailed(data, String reason) {
     String to = mask(data.to)
     log.error "${app.label}: SMS to ${to} failed (${reason})"
     smsResult(data.to, "FAILED (${reason})", "SMS to ${to} FAILED (${reason})")
-    notifyDevices?.each { it.deviceNotification(clip("${app.label}: SMS to ${to} failed (${reason}). Message: ${data.msg}")) }
+    pushAll(clip("${app.label}: SMS to ${to} failed (${reason}). Message: ${data.msg}"))
 }
 
 private void smsResult(String to, String result, String summary) {
@@ -860,16 +875,22 @@ private List sensorWarnings() {
     return w
 }
 
+// The toggles default to on, and a new monitor has no saved value until its page is submitted
+private boolean highOn() { return highEnabled != false }
+private boolean lowOn()  { return lowEnabled != false }
+
 private List limitWarnings() {
     List w = []
-    if (highEnabled && lowEnabled && highTemp != null && lowTemp != null && (highTemp as BigDecimal) <= (lowTemp as BigDecimal)) {
+    if (highOn() && highTemp == null) w << "the high alert is on but has no limit, so it can't trigger."
+    if (lowOn() && lowTemp == null) w << "the low alert is on but has no limit, so it can't trigger."
+    if (highOn() && lowOn() && highTemp != null && lowTemp != null && (highTemp as BigDecimal) <= (lowTemp as BigDecimal)) {
         w << "the high limit must be above the low limit."
     }
-    if (highEnabled && lowEnabled && highTemp != null && lowTemp != null && hysteresis &&
+    if (highOn() && lowOn() && highTemp != null && lowTemp != null && hysteresis &&
         (hysteresis as BigDecimal) >= ((highTemp as BigDecimal) - (lowTemp as BigDecimal))) {
         w << "hysteresis is as large as the gap between the limits; use a smaller value."
     }
-    if (!highEnabled && !lowEnabled) w << "no limits are turned on, so no alerts will be sent."
+    if (!highOn() && !lowOn()) w << "no limits are turned on, so no alerts will be sent."
     return w
 }
 
@@ -925,12 +946,12 @@ private String statusHtml(Map r) {
     if (!sensors) return "<i>No sensors selected yet.</i>"
     String u = location.temperatureScale
     String cond = state.condition ?: "normal"
-    String color = cond == "normal" ? "green" : "red"
+    String color = cond == "normal" ? "#27925a" : "#e0483a"
     TimeZone tz = location.timeZone
     String s = "<b>Average:</b> ${fmt(r.avg)}°${u} &nbsp; <b>Status:</b> <span style='color:${color}'>${statusWord(cond)}</span>"
     s += "<br><b>Alert window open now:</b> ${inWindow() ? 'Yes' : 'No'}"
-    if (state.downSince) s += "<br><span style='color:#c62828'><b>Too few sensors reporting – monitoring paused</b></span>"
-    (sensorWarnings() + limitWarnings() + (twilioEnabled ? twilioWarnings() : [])).each { s += "<br><span style='color:#c62828'><b>Check:</b> ${it}</span>" }
+    if (state.downSince) s += "<br><span style='color:#e0483a'><b>Too few sensors reporting – monitoring paused</b></span>"
+    (sensorWarnings() + limitWarnings() + (twilioEnabled ? twilioWarnings() : [])).each { s += "<br><span style='color:#e0483a'><b>Check:</b> ${it}</span>" }
     if (cond != "normal") {
         int max = effectiveMax()
         s += "<br><b>Alerts sent this event:</b> ${state.alertCount ?: 0}" + (max > 0 ? " of ${max}" : " (no limit)")
@@ -952,8 +973,8 @@ private String displayHtml(Map r) {
 
     String avgTxt = r.avg != null ? "${fmt(r.avg)}${u}" : "--"
     List limits = []
-    if (lowEnabled && lowTemp != null) limits << "Low limit ${fmt(lowTemp as BigDecimal)}${u}"
-    if (highEnabled && highTemp != null) limits << "High limit ${fmt(highTemp as BigDecimal)}${u}"
+    if (lowOn() && lowTemp != null) limits << "Low limit ${fmt(lowTemp as BigDecimal)}${u}"
+    if (highOn() && highTemp != null) limits << "High limit ${fmt(highTemp as BigDecimal)}${u}"
 
     String h = "<div style='font-family:sans-serif;max-width:640px'>"
     // Big average card
@@ -974,25 +995,25 @@ private String displayHtml(Map r) {
     // Sensor tiles
     h += "<div style='display:flex;flex-wrap:wrap;gap:8px;margin-top:10px'>"
     r.all.each { s ->
-        String border = "#ccc"
+        String border = "rgba(128,128,128,.5)"
         String tag = ""
         if (s.stale) { border = "#f9a825"; tag = "stale – ignored" }
         else if (r.valid.size() > 1 && s.name == r.hottest?.name) { border = "#c62828"; tag = "warmest" }
         else if (r.valid.size() > 1 && s.name == r.coldest?.name) { border = "#1565c0"; tag = "coldest" }
         h += "<div style='flex:1 1 140px;border:2px solid ${border};border-radius:10px;padding:8px 10px'>"
-        h += "<div style='font-size:12px;color:#555;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>${escapeHtml(s.name)}</div>"
+        h += "<div style='font-size:12px;opacity:.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>${escapeHtml(s.name)}</div>"
         h += "<div style='font-size:24px;font-weight:bold'>${fmt(s.temp)}${u}</div>"
-        h += "<div style='font-size:11px;color:#777'>${timeAgo(s.updated)}${tag ? ' &bull; ' + tag : ''}</div>"
+        h += "<div style='font-size:11px;opacity:.7'>${timeAgo(s.updated)}${tag ? ' &bull; ' + tag : ''}</div>"
         h += "</div>"
     }
     h += "</div>"
-    h += "<div style='font-size:11px;color:#888;margin-top:6px'>As of ${new Date().format('h:mm:ss a', tz)}</div>"
+    h += "<div style='font-size:11px;opacity:.65;margin-top:6px'>As of ${new Date().format('h:mm:ss a', tz)}</div>"
     h += "</div>"
     return h
 }
 
 private String rangeBarHtml(BigDecimal avg) {
-    if (avg == null || !(highEnabled && highTemp != null && lowEnabled && lowTemp != null)) return ""
+    if (avg == null || !(highOn() && highTemp != null && lowOn() && lowTemp != null)) return ""
     BigDecimal lo = lowTemp as BigDecimal, hi = highTemp as BigDecimal
     if (hi <= lo) return ""
     BigDecimal pad = (hi - lo) * 0.5
@@ -1001,7 +1022,7 @@ private String rangeBarHtml(BigDecimal avg) {
     double loP = pct(lo), hiP = pct(hi), aP = pct(avg)
     String s = "<div style='position:relative;height:14px;margin:14px 4px 4px;border-radius:7px;"
     s += "background:linear-gradient(to right,#1565c0 0%,#1565c0 ${loP}%,#43a047 ${loP}%,#43a047 ${hiP}%,#c62828 ${hiP}%,#c62828 100%)'>"
-    s += "<div style='position:absolute;left:calc(${aP}% - 3px);top:-5px;width:6px;height:24px;background:#222;border-radius:3px'></div>"
+    s += "<div style='position:absolute;left:calc(${aP}% - 3px);top:-5px;width:6px;height:24px;background:currentColor;border-radius:3px'></div>"
     s += "</div>"
     return s
 }
@@ -1019,7 +1040,7 @@ private String readingsHtml(Map r) {
     String u = location.temperatureScale
     if (!r.all) return "<i>No readings.</i>"
     String rows = r.all.collect {
-        "<tr><td>${escapeHtml(it.name)}</td><td style='text-align:right'>${fmt(it.temp)}°${u}</td><td>${it.stale ? '<span style=\"color:orange\">stale – ignored</span>' : ''}</td></tr>"
+        "<tr><td>${escapeHtml(it.name)}</td><td style='text-align:right'>${fmt(it.temp)}°${u}</td><td>${it.stale ? '<span style=\"color:#c47a00\">stale – ignored</span>' : ''}</td></tr>"
     }.join("")
     return "<table style='border-collapse:collapse'>${rows}</table>"
 }
@@ -1031,8 +1052,8 @@ private String sensorsSummary() {
 private String limitsSummary() {
     String u = "°${location.temperatureScale}"
     List p = []
-    if (highEnabled && highTemp != null) p << "High ${highTemp}${u}"
-    if (lowEnabled && lowTemp != null) p << "Low ${lowTemp}${u}"
+    if (highOn() && highTemp != null) p << "High ${highTemp}${u}"
+    if (lowOn() && lowTemp != null) p << "Low ${lowTemp}${u}"
     p ? p.join(" / ") : "Tap to set limits and messages"
 }
 

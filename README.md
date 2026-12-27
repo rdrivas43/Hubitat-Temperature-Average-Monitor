@@ -2,7 +2,7 @@
 
 A Hubitat Elevation app that averages a group of temperature sensors and sends alerts by Twilio SMS and/or Hubitat notification devices when the average goes above or below limits you set.
 
-**Current version:** 1.4.0 (2026-12-21)
+**Current version:** 1.4.1 (2026-12-27)
 
 ## Features
 
@@ -57,6 +57,7 @@ You need your Twilio **Account SID** and a Twilio phone number (or Messaging Ser
 
 ## Version history
 
+- **1.4.1** (2026-12-27) – Fixes: "reporting again" notices now wait for the alert window and daily cap; a limit that is on but blank shows a warning, and limit fields always show on a new monitor; one failing notification device no longer stops the texts. Colors readable in the hub's dark mode (platform 2.5.3)
 - **1.4.0** (2026-12-21) – Fixes: overnight alert windows, unlimited messages when the schedule page was never opened, raising the message limit mid-event, phone numbers in logged Twilio errors, over-long test messages. Adds: retry of failed texts, Twilio delivery check, single-sensor dropout alert, 10-minute grace for sensor notices (which now follow the alert window and daily cap), 180-minute stale default for new monitors, more settings checks, `importUrl`. Less polling and fewer state writes
 - **1.3.0** (2026-12-19) – Bug fixes (hysteresis, polling after settings save, stale detection, duplicate alerts), Twilio API Key support, SMS-friendly text, masked numbers in logs, per-recipient results, push fallback when SMS fails, settings validation, sensors-offline alert
 - **1.2.0** (2026-12-19) – Current temperature display on the main page (average card, range bar, per-sensor tiles, Refresh button)
