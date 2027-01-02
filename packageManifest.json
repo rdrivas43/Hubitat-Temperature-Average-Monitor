@@ -1,0 +1,22 @@
+{
+  "packageName": "Temperature Average Monitor",
+  "author": "RDR",
+  "version": "1.5.0",
+  "minimumHEVersion": "2.3.0",
+  "dateReleased": "2027-01-01",
+  "documentationLink": "https://github.com/rdrivas43/Hubitat-Temperature-Average-Monitor#readme",
+  "communityLink": "https://github.com/rdrivas43/Hubitat-Temperature-Average-Monitor/issues",
+  "releaseNotes": "1.5.0 - Alert when any single sensor is too cold; points out sensors that never reported; lighter checking.",
+  "apps": [
+    {
+      "id": "cb6741e8-cfa0-4209-8723-e1d1ae55800b",
+      "name": "Temperature Average Monitor",
+      "namespace": "rdrcode",
+      "location": "https://raw.githubusercontent.com/rdrivas43/Hubitat-Temperature-Average-Monitor/main/Temperature_Average_Monitor.groovy",
+      "required": true,
+      "oauth": false,
+      "primary": true
+    }
+  ],
+  "drivers": []
+}

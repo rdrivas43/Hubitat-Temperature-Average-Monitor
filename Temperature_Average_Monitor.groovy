@@ -19,6 +19,10 @@
  *  Install multiple times for multiple sensor groups.
  *
  *  Version history
+ *   1.5.0  2027-01-01  Adds: alert when any single sensor is below its own limit, even if the average is fine;
+ *                      sensors that have never reported are pointed out. Fix: tapping Done no longer cancels
+ *                      waiting text retries. Lighter: checks every 5 minutes instead of every minute while an
+ *                      alert is held by the alert window or daily cap
  *   1.4.1  2026-12-27  Fixes: "reporting again" notices could go out outside the alert window or over the daily cap
  *                      (now held until allowed); a limit switched on but left blank gave no warning, and its field
  *                      could be hidden on a new monitor; one failing notification device could stop the texts.
@@ -42,8 +46,8 @@
  *   1.0.0  2026-12-19  Initial release
  */
 
-String appVersion() { return "1.4.1" }
-String appVersionDate() { return "2026-12-27" }
+String appVersion() { return "1.5.0" }
+String appVersionDate() { return "2027-01-01" }
 
 int staleDefault()       { return 180 }             // minutes
 long offlineGraceMs()    { return 10 * 60000L }     // how long a sensor problem must last before a notice goes out
@@ -143,6 +147,8 @@ def limitsPage() {
             if (lowOn()) input "lowTemp", "decimal", title: "Low limit (${u})", required: true, submitOnChange: true
             input "hysteresis", "decimal", title: "Hysteresis (${u}) – how far back inside the limit before it counts as normal",
                   defaultValue: 1.0, range: "0..20"
+            input "singleLow", "decimal", title: "Also alert when any ONE sensor is below (${u}) – blank = off", required: false, submitOnChange: true
+            paragraph "<small>Catches one freezing room that the average hides. Uses the same alert window, delay, repeat and daily cap settings.</small>"
             limitWarnings().each { paragraph "<span style='color:#e0483a'><b>Check:</b> ${it}</span>" }
         }
         section("<b>Alert message</b>") {
@@ -251,7 +257,8 @@ def installed() {
 def updated() {
     logDebug "updated"
     unsubscribe()
-    unschedule()
+    // Only the timers set up again below. Text retries and delivery checks must survive tapping Done.
+    ["evaluate", "debouncedEvaluate", "periodicCheck", "logsOff"].each { unschedule(it) }
     state.repeatsDone = false      // re-check against the limits, which may just have been raised
     initialize()
 }
@@ -267,6 +274,8 @@ def initialize() {
     if (!state.condition) resetEvent()
     state.fastPoll = false
     if (sensors) subscribe(sensors, "temperature", tempHandler)
+    List silent = neverReported()
+    if (silent) log.warn "${app.label}: no temperature reading yet from ${silent.join(', ')}"
     manageChild()
     if ((state.condition ?: "normal") != "normal") startFastPoll()   // keep repeats on time after a settings save mid-alert
     runEvery5Minutes("evaluate")      // catches stale sensors & window changes
@@ -280,6 +289,7 @@ private void pruneState() {
     List ids = sensors?.collect { it.id.toString() } ?: []
     if (state.smsResults) state.smsResults = state.smsResults.findAll { k, v -> k in to }
     if (state.dropped)    state.dropped    = state.dropped.findAll { k, v -> k in ids }
+    if (state.coldSensors) state.coldSensors = state.coldSensors.findAll { k, v -> k in ids }
     if (state.dropDays)   state.dropDays   = state.dropDays.findAll { k, v -> k in ids }
 }
 
@@ -325,6 +335,7 @@ def evaluate() {
     updateChild(r)
 
     if (!sensors) return
+    checkSingles(r)
     int needed = (minSensors ?: 1) as int
     if (r.avg == null || r.valid.size() < needed) {
         handleTooFewSensors(r, needed)
@@ -441,6 +452,57 @@ private void checkDropouts(Map r) {
     }
 }
 
+// Each sensor against its own low limit, so a cold room can't hide behind a normal average
+private void checkSingles(Map r) {
+    Map cold = (state.coldSensors ?: [:]) as Map
+    if (settings.singleLow == null) {
+        if (cold) state.remove("coldSensors")
+        return
+    }
+    BigDecimal limit = settings.singleLow as BigDecimal
+    BigDecimal back = limit + ([(hysteresis ?: 0) as BigDecimal, 0.5G].max() as BigDecimal)
+    String u = location.temperatureScale
+    long n = now()
+    boolean changed = false
+    List due = [], over = []
+    r.valid.each { s ->                       // a sensor that went silent keeps its entry until it reports again
+        Map rec = cold[s.id] as Map
+        if (s.temp < limit) {
+            if (!rec) {
+                rec = [name: s.name, since: n, count: 0, last: 0]
+                cold[s.id] = rec
+                changed = true
+                logInfo "${s.name} is ${fmt(s.temp)}°${u}, below its limit of ${fmt(limit)}°${u}"
+            }
+            if (singleDue(rec, n)) due << s
+        } else if (rec && s.temp >= back) {
+            if ((rec.count as int) > 0) over << s
+            cold.remove(s.id)
+            changed = true
+            logInfo "${s.name} is back to ${fmt(s.temp)}°${u}"
+        }
+    }
+    if (due && inWindow() && !dailyCapReached()) {
+        due.each { s ->
+            cold[s.id].count = (cold[s.id].count as int) + 1
+            cold[s.id].last = n
+        }
+        changed = true
+        countMessage()
+        sendAll("${app.label}: TOO COLD: ${due.collect { "${it.name} ${fmt(it.temp)}°${u}" }.join(', ')} (limit ${fmt(limit)}°${u}).".toString())
+    }
+    if (over && recoveryEnabled != false && (!recoveryRespectsWindow || inWindow())) {
+        sendAll("${app.label}: back above the limit: ${over.collect { "${it.name} ${fmt(it.temp)}°${u}" }.join(', ')}.".toString())
+    }
+    if (changed) state.coldSensors = cold
+}
+
+private boolean singleDue(Map rec, long n) {
+    int count = rec.count as int, max = effectiveMax()
+    if (count == 0) return n - (rec.since as long) >= ((delayMinutes ?: 0) as long) * 60000L
+    return (max == 0 || count < max) && n - (rec.last as long) >= ((repeatMinutes ?: 30) as long) * 60000L - 5000L
+}
+
 private String determineCondition(BigDecimal avg, boolean useHysteresis) {
     BigDecimal h = useHysteresis ? ((hysteresis ?: 0) as BigDecimal) : 0G
     String cur = state.condition ?: "normal"
@@ -465,14 +527,17 @@ private void checkAlert(String cond, Map r) {
     }
     if (!inWindow()) {
         logDebug "Outside alert window; alert held"
+        stopFastPoll()     // the 5-minute check notices when the window opens
         return
     }
 
     int count = (state.alertCount ?: 0) as int
     if (dailyCapReached()) {
         logDebug "Daily cap of ${dailyLimit} reached; alert held"
+        stopFastPoll()
         return
     }
+    if (!state.repeatsDone) startFastPoll()
     if (count == 0) {
         sendAlert(cond, r)
         return
@@ -559,6 +624,7 @@ private void startFastPoll() {
 }
 
 private void stopFastPoll() {
+    if (!state.fastPoll) return
     unschedule("periodicCheck")
     state.fastPoll = false
 }
@@ -864,8 +930,14 @@ private String smsText(String s) {
             .replace("\u2026", "...").replace("\u00A0", " ")
 }
 
+private List neverReported() {
+    return (sensors ?: []).findAll { it.currentValue("temperature") == null }.collect { it.displayName }
+}
+
 private List sensorWarnings() {
     List w = []
+    List silent = neverReported()
+    if (silent) w << "no temperature reading yet from ${escapeHtml(silent.join(', '))}; not in the average."
     if (sensors && staleLimit() == 0) {
         w << "sensors are never ignored, so one with a dead battery keeps its last reading in the average and no sensor notices are sent. 180 minutes is a good starting point."
     }
@@ -890,7 +962,7 @@ private List limitWarnings() {
         (hysteresis as BigDecimal) >= ((highTemp as BigDecimal) - (lowTemp as BigDecimal))) {
         w << "hysteresis is as large as the gap between the limits; use a smaller value."
     }
-    if (!highOn() && !lowOn()) w << "no limits are turned on, so no alerts will be sent."
+    if (!highOn() && !lowOn() && settings.singleLow == null) w << "no limits are turned on, so no alerts will be sent."
     return w
 }
 
@@ -952,6 +1024,7 @@ private String statusHtml(Map r) {
     s += "<br><b>Alert window open now:</b> ${inWindow() ? 'Yes' : 'No'}"
     if (state.downSince) s += "<br><span style='color:#e0483a'><b>Too few sensors reporting – monitoring paused</b></span>"
     (sensorWarnings() + limitWarnings() + (twilioEnabled ? twilioWarnings() : [])).each { s += "<br><span style='color:#e0483a'><b>Check:</b> ${it}</span>" }
+    if (state.coldSensors) s += "<br><span style='color:#e0483a'><b>Too cold:</b> ${escapeHtml(state.coldSensors.values()*.name.join(', '))}</span>"
     if (cond != "normal") {
         int max = effectiveMax()
         s += "<br><b>Alerts sent this event:</b> ${state.alertCount ?: 0}" + (max > 0 ? " of ${max}" : " (no limit)")
@@ -1054,6 +1127,7 @@ private String limitsSummary() {
     List p = []
     if (highOn() && highTemp != null) p << "High ${highTemp}${u}"
     if (lowOn() && lowTemp != null) p << "Low ${lowTemp}${u}"
+    if (settings.singleLow != null) p << "Any sensor below ${settings.singleLow}${u}"
     p ? p.join(" / ") : "Tap to set limits and messages"
 }
 

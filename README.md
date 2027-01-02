@@ -2,13 +2,14 @@
 
 A Hubitat Elevation app that averages a group of temperature sensors and sends alerts by Twilio SMS and/or Hubitat notification devices when the average goes above or below limits you set.
 
-**Current version:** 1.4.1 (2026-12-27)
+**Current version:** 1.5.0 (2027-01-01)
 
 ## Features
 
 - Average any number of temperature sensors, with optional exclusion of sensors that stop reporting
 - Optional virtual child device showing the live average
 - High and/or low limits with hysteresis to prevent repeated alerts at the limit
+- Optional alert when any single sensor is below its own limit, even if the average is fine
 - Custom alert and back-to-normal messages with placeholders, including per-device values
 - Alert window by time of day (overnight OK; hours after midnight count as the day the window opened), days of week and modes
 - Delay before the first alert
@@ -23,6 +24,11 @@ A Hubitat Elevation app that averages a group of temperature sensors and sends a
 - Test button and live status page
 
 ## Installation
+
+**With Hubitat Package Manager:** choose **Install > From a URL** and paste:
+`https://raw.githubusercontent.com/rdrivas43/Hubitat-Temperature-Average-Monitor/main/packageManifest.json`
+
+**By hand:**
 
 1. In Hubitat, open **Apps Code → + New App**.
 2. Paste the contents of `Temperature_Average_Monitor.groovy`, or click **Import** and use
@@ -57,6 +63,7 @@ You need your Twilio **Account SID** and a Twilio phone number (or Messaging Ser
 
 ## Version history
 
+- **1.5.0** (2027-01-01) – Adds: alert when any single sensor is below its own limit; sensors that have never reported are pointed out; Hubitat Package Manager support. Fix: tapping Done no longer cancels waiting text retries. Checks every 5 minutes instead of every minute while an alert is held
 - **1.4.1** (2026-12-27) – Fixes: "reporting again" notices now wait for the alert window and daily cap; a limit that is on but blank shows a warning, and limit fields always show on a new monitor; one failing notification device no longer stops the texts. Colors readable in the hub's dark mode (platform 2.5.3)
 - **1.4.0** (2026-12-21) – Fixes: overnight alert windows, unlimited messages when the schedule page was never opened, raising the message limit mid-event, phone numbers in logged Twilio errors, over-long test messages. Adds: retry of failed texts, Twilio delivery check, single-sensor dropout alert, 10-minute grace for sensor notices (which now follow the alert window and daily cap), 180-minute stale default for new monitors, more settings checks, `importUrl`. Less polling and fewer state writes
 - **1.3.0** (2026-12-19) – Bug fixes (hysteresis, polling after settings save, stale detection, duplicate alerts), Twilio API Key support, SMS-friendly text, masked numbers in logs, per-recipient results, push fallback when SMS fails, settings validation, sensors-offline alert
